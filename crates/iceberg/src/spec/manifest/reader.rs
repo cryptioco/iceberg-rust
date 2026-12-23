@@ -17,11 +17,13 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use super::Manifest;
+use crate::cache::{IcebergMetadataCacheRef, ManifestKey};
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::{Result, invalid_data};
 use crate::io::FileIO;
-use crate::io::object_cache::ObjectCache;
 use crate::runtime::Runtime;
 use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile};
 
@@ -33,17 +35,21 @@ pub struct ManifestReader {
     /// Manifests are parsed on this runtime's cpu handle, so the Avro decoding
     /// of many manifests runs in parallel instead of on the calling task.
     runtime: Runtime,
-    object_cache: Arc<ObjectCache>,
+    metadata_cache: IcebergMetadataCacheRef,
 }
 
 impl ManifestReader {
     /// Create a manifest reader that parses manifests on `runtime` and caches
-    /// them in `object_cache`.
-    pub(crate) fn new(file_io: FileIO, runtime: Runtime, object_cache: Arc<ObjectCache>) -> Self {
+    /// them in `metadata_cache`.
+    pub(crate) fn new(
+        file_io: FileIO,
+        runtime: Runtime,
+        metadata_cache: IcebergMetadataCacheRef,
+    ) -> Self {
         Self {
             file_io,
             runtime,
-            object_cache,
+            metadata_cache,
         }
     }
 
@@ -57,27 +63,33 @@ impl ManifestReader {
     /// an [`ErrorKind::Unexpected`](crate::ErrorKind::Unexpected) error naming the
     /// manifest.
     pub async fn read(&self, manifest_file: &ManifestFile) -> Result<Arc<Manifest>> {
-        self.object_cache
-            .get_or_load_manifest(manifest_file, self.read_uncached(manifest_file))
+        let loader = ManifestLoader {
+            reader: self,
+            manifest_file,
+        };
+        self.metadata_cache
+            .manifest(&ManifestKey::new(manifest_file), loader)
             .await
     }
 
-    async fn read_uncached(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
+    async fn fetch(&self, manifest_file: &ManifestFile) -> Result<Bytes> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file
             .key_metadata
             .as_deref()
             .map(StandardKeyMetadata::decode)
             .transpose()?;
-        let bytes = match key_metadata {
+        match key_metadata {
             Some(key_metadata) => {
                 EncryptedInputFile::new(input_file, key_metadata)
                     .read()
-                    .await?
+                    .await
             }
-            None => input_file.read().await?,
-        };
+            None => input_file.read().await,
+        }
+    }
 
+    async fn decode(&self, manifest_file: &ManifestFile, bytes: Bytes) -> Result<Manifest> {
         let location = manifest_file.manifest_path.clone();
         let (metadata, mut entries) = self
             .runtime
@@ -160,6 +172,36 @@ impl ManifestReader {
     }
 }
 
+/// Loads one manifest for an [`IcebergMetadataCache`](crate::cache::IcebergMetadataCache).
+#[derive(Debug)]
+pub struct ManifestLoader<'a> {
+    reader: &'a ManifestReader,
+    manifest_file: &'a ManifestFile,
+}
+
+impl ManifestLoader<'_> {
+    /// Returns whether the file is encrypted, so [`Self::fetch`] returns decrypted bytes that
+    /// must not be persisted.
+    pub fn is_encrypted(&self) -> bool {
+        self.manifest_file.key_metadata.is_some()
+    }
+
+    /// Reads the Avro bytes of the manifest file, decrypted if it is encrypted.
+    pub async fn fetch(&self) -> Result<Bytes> {
+        self.reader.fetch(self.manifest_file).await
+    }
+
+    /// Decodes `bytes` returned by [`Self::fetch`] for this manifest.
+    pub async fn decode(&self, bytes: Bytes) -> Result<Manifest> {
+        self.reader.decode(self.manifest_file, bytes).await
+    }
+
+    /// Fetches and decodes the manifest.
+    pub async fn load(&self) -> Result<Manifest> {
+        self.decode(self.fetch().await?).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -167,6 +209,7 @@ mod tests {
 
     use super::*;
     use crate::ErrorKind;
+    use crate::cache::InMemoryMetadataCache;
     use crate::encryption::{EncryptedOutputFile, StandardKeyMetadata};
     use crate::io::FileIO;
     use crate::spec::{
@@ -358,7 +401,11 @@ mod tests {
         let mut manifest_file_b = manifest_file;
         manifest_file_b.first_row_id = Some(2000);
 
-        let reader = ManifestReader::new(io, test_runtime(), Arc::new(ObjectCache::new()));
+        let reader = ManifestReader::new(
+            io,
+            test_runtime(),
+            Arc::new(InMemoryMetadataCache::default()),
+        );
         let manifest_a = reader.read(&manifest_file_a).await.unwrap();
         let manifest_b = reader.read(&manifest_file_b).await.unwrap();
 
@@ -409,7 +456,11 @@ mod tests {
         let mut retry = manifest_file;
         retry.sequence_number = 36;
 
-        let reader = ManifestReader::new(io, test_runtime(), Arc::new(ObjectCache::new()));
+        let reader = ManifestReader::new(
+            io,
+            test_runtime(),
+            Arc::new(InMemoryMetadataCache::default()),
+        );
         let first = reader.read(&first_attempt).await.unwrap();
         let second = reader.read(&retry).await.unwrap();
 

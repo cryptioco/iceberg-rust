@@ -17,17 +17,13 @@
 
 use std::sync::Arc;
 
+use crate::cache::InMemoryMetadataCache;
 use crate::io::FileIO;
-use crate::io::object_cache::ObjectCache;
 use crate::runtime::Runtime;
 use crate::spec::ManifestReader;
 
 /// Returns a [`ManifestReader`] with caching disabled, so every read runs the
 /// reader's own fetch and parse.
 pub(crate) fn uncached_manifest_reader(file_io: FileIO, runtime: Runtime) -> ManifestReader {
-    ManifestReader::new(
-        file_io,
-        runtime,
-        Arc::new(ObjectCache::with_disabled_cache()),
-    )
+    ManifestReader::new(file_io, runtime, Arc::new(InMemoryMetadataCache::new(0)))
 }

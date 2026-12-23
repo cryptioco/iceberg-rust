@@ -23,8 +23,8 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt, stream};
 
 use crate::Result;
+use crate::cache::{IcebergMetadataCacheRef, InMemoryMetadataCache, ManifestKey};
 use crate::io::FileIO;
-use crate::io::object_cache::ObjectCache;
 use crate::spec::{ManifestFile, ManifestListReader, ManifestReader, TableMetadata};
 use crate::table::Table;
 
@@ -40,26 +40,19 @@ const DELETE_CONCURRENCY: usize = 10;
 /// property is `true` (the default), to avoid corrupting other tables that
 /// may share the same data files.
 ///
-/// When it returns, `table_info`'s manifest cache, shared with its clones, is
-/// cleared, since its entries may name deleted files.
-pub async fn drop_table_data(table_info: &Table) -> Result<()> {
-    let result = delete_table_files(table_info).await;
-    // The table's cached manifests may name files the purge deleted.
-    table_info.invalidate_object_cache();
-    result
-}
-
-/// Deletes the files referenced by `table_info`.
+/// When it returns, the manifests and manifest lists of `table_info`'s snapshots are
+/// dropped from its metadata cache, since they may name deleted files.
 ///
 /// Manifests and manifest lists are read uncached: each is read once, and caching
 /// them would keep every parsed manifest in memory until the purge ends.
-async fn delete_table_files(table_info: &Table) -> Result<()> {
+pub async fn drop_table_data(table_info: &Table) -> Result<()> {
     let mut manifest_lists_to_delete: HashSet<String> = HashSet::new();
     let mut manifests_to_delete: HashMap<String, ManifestFile> = HashMap::new();
+    let mut cached_manifests: HashSet<ManifestKey> = HashSet::new();
 
     let metadata = table_info.metadata_ref();
     let io = table_info.file_io();
-    let uncached = Arc::new(ObjectCache::with_disabled_cache());
+    let uncached: IcebergMetadataCacheRef = Arc::new(InMemoryMetadataCache::new(0));
     // Load all manifest lists concurrently
     let results: Vec<_> =
         futures::future::try_join_all(metadata.snapshots().map(|snapshot| async {
@@ -81,23 +74,51 @@ async fn delete_table_files(table_info: &Table) -> Result<()> {
             manifest_lists_to_delete.insert(manifest_list_location);
         }
         for manifest_file in manifest_list.entries() {
+            cached_manifests.insert(ManifestKey::new(manifest_file));
             manifests_to_delete.insert(manifest_file.manifest_path.clone(), manifest_file.clone());
         }
     }
+
+    let result = delete_table_files(
+        table_info,
+        uncached,
+        &manifests_to_delete,
+        &manifest_lists_to_delete,
+    )
+    .await;
+
+    let cache = table_info.metadata_cache();
+    for location in &manifest_lists_to_delete {
+        cache.invalidate_manifest_list(location).await;
+    }
+    for key in &cached_manifests {
+        cache.invalidate_manifest(key).await;
+    }
+    result
+}
+
+async fn delete_table_files(
+    table_info: &Table,
+    uncached: IcebergMetadataCacheRef,
+    manifests_to_delete: &HashMap<String, ManifestFile>,
+    manifest_lists_to_delete: &HashSet<String>,
+) -> Result<()> {
+    let metadata = table_info.metadata_ref();
+    let io = table_info.file_io();
 
     // Delete data files only if gc.enabled is true, to avoid corrupting shared tables
     if metadata.table_properties().gc_enabled()? {
         let manifest_reader =
             ManifestReader::new(io.clone(), table_info.runtime().clone(), uncached);
-        delete_data_files(io, &manifest_reader, &manifests_to_delete).await?;
+        delete_data_files(io, &manifest_reader, manifests_to_delete).await?;
     }
 
     // Delete manifest files
-    let manifest_paths: Vec<String> = manifests_to_delete.into_keys().collect();
+    let manifest_paths: Vec<String> = manifests_to_delete.keys().cloned().collect();
     io.delete_stream(stream::iter(manifest_paths)).await?;
 
     // Delete manifest lists
-    io.delete_stream(stream::iter(manifest_lists_to_delete))
+    io.delete_stream(stream::iter(manifest_lists_to_delete.clone()))
         .await?;
 
     // Delete previous metadata files
@@ -197,7 +218,18 @@ mod tests {
     use crate::test_utils::{append_to, data_file};
 
     #[tokio::test]
-    async fn test_drop_table_data_clears_object_cache() {
+    async fn test_drop_table_data_clears_only_its_metadata_cache_entries() {
+        let cache = Arc::new(InMemoryMetadataCache::default());
+        let mut other = TableTestFixture::new();
+        other.setup_manifest_files().await;
+        let other = share_cache(other.table.clone(), &cache);
+        let other_snapshot = other.metadata().current_snapshot().unwrap();
+        let other_list = other
+            .manifest_list_reader(other_snapshot)
+            .load()
+            .await
+            .unwrap();
+
         let fixture = TableTestFixture::new_empty();
         let data_file_path = format!("{}/data/a.parquet", fixture.table_location);
         let table = append_to(&fixture.table, vec![data_file(
@@ -206,6 +238,7 @@ mod tests {
             1,
         )])
         .await;
+        let table = share_cache(table, &cache);
         let snapshot = table.metadata().current_snapshot().unwrap();
         let manifest_list = table.manifest_list_reader(snapshot).load().await.unwrap();
         let manifest_file = &manifest_list.entries()[0];
@@ -216,5 +249,17 @@ mod tests {
         // With the files deleted, a read can only succeed from the cache.
         assert!(table.manifest_list_reader(snapshot).load().await.is_err());
         assert!(table.manifest_reader().read(manifest_file).await.is_err());
+
+        std::fs::remove_file(other_snapshot.manifest_list()).unwrap();
+        let cached = other.manifest_list_reader(other_snapshot).load().await;
+        assert!(Arc::ptr_eq(&other_list, &cached.unwrap()));
+    }
+
+    fn share_cache(table: Table, cache: &Arc<InMemoryMetadataCache>) -> Table {
+        table
+            .into_builder()
+            .metadata_cache(cache.clone())
+            .build()
+            .unwrap()
     }
 }

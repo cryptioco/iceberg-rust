@@ -24,7 +24,9 @@ use async_trait::async_trait;
 use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::ParquetMetaData;
 
-use crate::spec::{Manifest, ManifestList};
+use crate::Result;
+pub use crate::io::object_cache::{InMemoryMetadataCache, ManifestKey};
+use crate::spec::{Manifest, ManifestList, ManifestListLoader, ManifestLoader};
 
 /// A trait for caching in-memory objects of given type.
 ///
@@ -59,6 +61,33 @@ pub trait ObjectCacheProvide: Send + Sync {
 /// CacheProvider is a type alias for a thread-safe reference-counted pointer to a CacheProvide trait object.
 pub type ObjectCacheProvider = Arc<dyn ObjectCacheProvide>;
 
+/// Caches manifests and manifest lists, and decides how to load the ones it does not hold.
+///
+/// Set it with [`TableBuilder::metadata_cache`](crate::table::TableBuilder::metadata_cache).
+/// Entries are keyed by file path, so paths must be unique across the tables sharing a cache.
+#[async_trait]
+pub trait IcebergMetadataCache: Debug + Send + Sync {
+    /// Returns the manifest identified by `key`, using `loader` if it is not cached.
+    async fn manifest(
+        &self,
+        key: &ManifestKey,
+        loader: ManifestLoader<'_>,
+    ) -> Result<Arc<Manifest>>;
+    /// Returns the manifest list at `location`, using `loader` if it is not cached.
+    async fn manifest_list(
+        &self,
+        location: &str,
+        loader: ManifestListLoader<'_>,
+    ) -> Result<Arc<ManifestList>>;
+    /// Drops the manifest identified by `key`, whose file was deleted.
+    async fn invalidate_manifest(&self, key: &ManifestKey);
+    /// Drops the manifest list at `location`, whose file was deleted.
+    async fn invalidate_manifest_list(&self, location: &str);
+}
+
+/// A shared [`IcebergMetadataCache`].
+pub type IcebergMetadataCacheRef = Arc<dyn IcebergMetadataCache>;
+
 /// Caches decoded Parquet metadata of immutable data files, shared by every scan.
 ///
 /// Entries are keyed by file path, so paths must be unique across the tables sharing a cache.
@@ -83,5 +112,6 @@ mod tests {
 
     struct _TestDynCompatibleForObjectCache(Arc<dyn ObjectCache<String, Arc<Manifest>>>);
     struct _TestDynCompatibleForObjectCacheProvider(ObjectCacheProvider);
+    struct _TestDynCompatibleForIcebergMetadataCache(IcebergMetadataCacheRef);
     struct _TestDynCompatibleForParquetMetadataCache(ParquetMetadataCacheRef);
 }

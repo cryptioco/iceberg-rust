@@ -20,12 +20,13 @@
 use std::sync::Arc;
 
 use crate::arrow::ArrowReaderBuilder;
+use crate::cache::{IcebergMetadataCacheRef, InMemoryMetadataCache};
 use crate::encryption::EncryptionManager;
 use crate::encryption::kms::KeyManagementClient;
 use crate::error::invalid_data;
 use crate::inspect::MetadataTable;
 use crate::io::FileIO;
-use crate::io::object_cache::ObjectCache;
+use crate::io::object_cache::DEFAULT_CACHE_SIZE_BYTES;
 use crate::runtime::Runtime;
 use crate::scan::TableScanBuilder;
 use crate::spec::{
@@ -43,7 +44,7 @@ pub struct TableBuilder {
     readonly: bool,
     disable_cache: bool,
     cache_size_bytes: Option<u64>,
-    object_cache: Option<Arc<ObjectCache>>,
+    metadata_cache: Option<IcebergMetadataCacheRef>,
     runtime: Option<Runtime>,
     labels: Option<Labels>,
 }
@@ -59,7 +60,7 @@ impl TableBuilder {
             readonly: false,
             disable_cache: false,
             cache_size_bytes: None,
-            object_cache: None,
+            metadata_cache: None,
             runtime: None,
             labels: None,
         }
@@ -86,7 +87,9 @@ impl TableBuilder {
     /// required - passes in the TableIdent to use for the Table
     pub fn identifier(mut self, identifier: TableIdent) -> Self {
         self.identifier = Some(identifier);
-        self.object_cache = None;
+        if self.disable_cache || self.cache_size_bytes.is_some() {
+            self.metadata_cache = None;
+        }
         self
     }
 
@@ -101,14 +104,25 @@ impl TableBuilder {
     /// get cached.
     pub fn disable_cache(mut self) -> Self {
         self.disable_cache = true;
-        self.object_cache = None;
+        self.metadata_cache = None;
         self
     }
 
     /// optionally set a non-default metadata cache size
     pub fn cache_size_bytes(mut self, cache_size_bytes: u64) -> Self {
         self.cache_size_bytes = Some(cache_size_bytes);
-        self.object_cache = None;
+        self.metadata_cache = None;
+        self
+    }
+
+    /// optional - sets the cache for manifests and manifest lists, which other tables may share.
+    ///
+    /// Replaces the table's own in-memory cache and overrides [`Self::disable_cache`] and
+    /// [`Self::cache_size_bytes`].
+    pub fn metadata_cache(mut self, metadata_cache: IcebergMetadataCacheRef) -> Self {
+        self.disable_cache = false;
+        self.cache_size_bytes = None;
+        self.metadata_cache = Some(metadata_cache);
         self
     }
 
@@ -145,7 +159,7 @@ impl TableBuilder {
             readonly,
             disable_cache,
             cache_size_bytes,
-            object_cache,
+            metadata_cache,
             runtime,
             labels,
         } = self;
@@ -177,14 +191,16 @@ impl TableBuilder {
         let encryption_manager =
             EncryptionManager::from_table_metadata(kms_client.as_ref(), &metadata)?;
 
-        let object_cache = if let Some(object_cache) = object_cache {
-            object_cache
-        } else if disable_cache {
-            Arc::new(ObjectCache::with_disabled_cache())
-        } else if let Some(cache_size_bytes) = cache_size_bytes {
-            Arc::new(ObjectCache::new_with_capacity(cache_size_bytes))
-        } else {
-            Arc::new(ObjectCache::new())
+        let (metadata_cache, cache_size_bytes) = match metadata_cache {
+            Some(metadata_cache) => (metadata_cache, cache_size_bytes),
+            None => {
+                let size = match disable_cache {
+                    true => 0,
+                    false => cache_size_bytes.unwrap_or(DEFAULT_CACHE_SIZE_BYTES),
+                };
+                let cache: IcebergMetadataCacheRef = Arc::new(InMemoryMetadataCache::new(size));
+                (cache, Some(size))
+            }
         };
 
         Ok(Table {
@@ -193,7 +209,8 @@ impl TableBuilder {
             metadata,
             identifier,
             readonly,
-            object_cache,
+            metadata_cache,
+            cache_size_bytes,
             runtime,
             encryption_manager,
             labels,
@@ -209,7 +226,8 @@ pub struct Table {
     metadata: TableMetadataRef,
     identifier: TableIdent,
     readonly: bool,
-    object_cache: Arc<ObjectCache>,
+    metadata_cache: IcebergMetadataCacheRef,
+    cache_size_bytes: Option<u64>,
     runtime: Runtime,
     encryption_manager: Option<Arc<EncryptionManager>>,
     labels: Option<Labels>,
@@ -238,13 +256,6 @@ impl Table {
 
     /// Converts this [`Table`] into a [`TableBuilder`] pre-populated with its current state.
     pub fn into_builder(self) -> TableBuilder {
-        let cache_size_bytes = self.object_cache.cache_size_bytes();
-        let (disable_cache, cache_size_bytes) = if cache_size_bytes == 0 {
-            (true, None)
-        } else {
-            (false, Some(cache_size_bytes))
-        };
-
         TableBuilder {
             file_io: Some(self.file_io),
             metadata_location: self.metadata_location,
@@ -252,9 +263,9 @@ impl Table {
             identifier: Some(self.identifier),
             kms_client: self.encryption_manager.map(|em| em.kms_client().clone()),
             readonly: self.readonly,
-            disable_cache,
-            cache_size_bytes,
-            object_cache: Some(self.object_cache),
+            disable_cache: false,
+            cache_size_bytes: self.cache_size_bytes,
+            metadata_cache: Some(self.metadata_cache),
             runtime: Some(self.runtime),
             labels: self.labels,
         }
@@ -292,9 +303,8 @@ impl Table {
         &self.file_io
     }
 
-    /// Drops every manifest and manifest list cached for this table and its clones.
-    pub(crate) fn invalidate_object_cache(&self) {
-        self.object_cache.invalidate_all();
+    pub(crate) fn metadata_cache(&self) -> &IcebergMetadataCacheRef {
+        &self.metadata_cache
     }
 
     /// Returns the [`EncryptionManager`] for this table, if encryption is
@@ -348,7 +358,7 @@ impl Table {
             self.file_io.clone(),
             self.metadata.clone(),
             self.encryption_manager.clone(),
-            self.object_cache.clone(),
+            self.metadata_cache.clone(),
         )
     }
 
@@ -363,7 +373,7 @@ impl Table {
         ManifestReader::new(
             self.file_io.clone(),
             self.runtime.clone(),
-            self.object_cache.clone(),
+            self.metadata_cache.clone(),
         )
     }
 
@@ -461,13 +471,21 @@ impl StaticTable {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
 
     use super::*;
     use crate::ErrorKind;
+    use crate::cache::{IcebergMetadataCache, ManifestKey};
     use crate::encryption::SensitiveBytes;
     use crate::encryption::kms::MemoryKeyManagementClient;
-    use crate::spec::TableProperties;
+    use crate::spec::{
+        Manifest, ManifestList, ManifestListLoader, ManifestLoader, TableProperties,
+    };
     use crate::test_utils::scan::TableTestFixture;
 
     fn load_test_metadata(filename: &str) -> TableMetadata {
@@ -557,7 +575,7 @@ mod tests {
     /// parses onto the new runtime, while the rebound table keeps serving what
     /// the original already cached.
     #[tokio::test]
-    async fn test_table_with_runtime_moves_work_and_keeps_object_cache() {
+    async fn test_table_with_runtime_moves_work_and_keeps_metadata_cache() {
         let old = tokio::runtime::Builder::new_multi_thread().build().unwrap();
         let mut fixture = TableTestFixture::new();
         fixture.setup_manifest_files().await;
@@ -604,7 +622,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_table_readers_serve_repeat_reads_from_object_cache() {
+    async fn test_table_readers_serve_repeat_reads_from_metadata_cache() {
         let mut fixture = TableTestFixture::new();
         fixture.setup_manifest_files().await;
         let table = &fixture.table;
@@ -669,7 +687,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn table_decrypts_manifest_list_via_object_cache() {
+    async fn table_decrypts_manifest_list_via_metadata_cache() {
         // The fixture contains a snapshot with key-id, encryption-keys (KEK + wrapped DEK),
         // all generated with the master key bytes below.
         let mut metadata: TableMetadata = load_test_metadata("TableMetadataV3ValidEncryption.json");
@@ -714,6 +732,112 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(manifest_list.entries().len(), 0);
+
+        let bytes_cache = Arc::new(BytesCache::default());
+        let table = table
+            .into_builder()
+            .metadata_cache(bytes_cache.clone())
+            .build()
+            .unwrap();
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let from_loader = table.manifest_list_reader(snapshot).load().await.unwrap();
+        assert_eq!(from_loader, manifest_list);
+        assert!(bytes_cache.0.lock().unwrap().is_empty());
+    }
+
+    #[derive(Debug, Default)]
+    struct BytesCache(Mutex<HashMap<String, Bytes>>);
+
+    impl BytesCache {
+        fn get(&self, path: &str) -> Option<Bytes> {
+            self.0.lock().unwrap().get(path).cloned()
+        }
+
+        fn insert(&self, path: &str, bytes: &Bytes) {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(path.to_string(), bytes.clone());
+        }
+    }
+
+    #[async_trait]
+    impl IcebergMetadataCache for BytesCache {
+        async fn manifest(
+            &self,
+            key: &ManifestKey,
+            loader: ManifestLoader<'_>,
+        ) -> Result<Arc<Manifest>> {
+            let bytes = match self.get(key.path()) {
+                Some(bytes) => bytes,
+                None => loader.fetch().await?,
+            };
+            if !loader.is_encrypted() {
+                self.insert(key.path(), &bytes);
+            }
+            loader.decode(bytes).await.map(Arc::new)
+        }
+
+        async fn manifest_list(
+            &self,
+            location: &str,
+            loader: ManifestListLoader<'_>,
+        ) -> Result<Arc<ManifestList>> {
+            let bytes = match self.get(location) {
+                Some(bytes) => bytes,
+                None => loader.fetch().await?,
+            };
+            if !loader.is_encrypted() {
+                self.insert(location, &bytes);
+            }
+            loader.decode(&bytes).map(Arc::new)
+        }
+
+        async fn invalidate_manifest(&self, key: &ManifestKey) {
+            self.0.lock().unwrap().remove(key.path());
+        }
+
+        async fn invalidate_manifest_list(&self, location: &str) {
+            self.0.lock().unwrap().remove(location);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_supplied_metadata_cache_decodes_stored_bytes_across_tables() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let cache = Arc::new(BytesCache::default());
+        let table = fixture
+            .table
+            .clone()
+            .into_builder()
+            .metadata_cache(cache.clone())
+            .build()
+            .unwrap();
+        let snapshot = table.metadata().current_snapshot().unwrap().clone();
+        let manifest_list = table.manifest_list_reader(&snapshot).load().await.unwrap();
+        let manifest_file = &manifest_list.entries()[0];
+        let manifest = table.manifest_reader().read(manifest_file).await.unwrap();
+        fs::remove_file(snapshot.manifest_list()).unwrap();
+        fs::remove_file(&manifest_file.manifest_path).unwrap();
+
+        let renamed = table
+            .into_builder()
+            .identifier(TableIdent::from_strs(["ns", "renamed"]).unwrap())
+            .build()
+            .unwrap();
+        assert_eq!(
+            renamed
+                .manifest_list_reader(&snapshot)
+                .load()
+                .await
+                .unwrap(),
+            manifest_list
+        );
+        assert_eq!(
+            renamed.manifest_reader().read(manifest_file).await.unwrap(),
+            manifest
+        );
     }
 
     #[tokio::test]
@@ -747,10 +871,7 @@ mod tests {
         let metadata = load_test_metadata("TableMetadataV3ValidMinimal.json");
         let runtime = Runtime::try_current().unwrap();
         let labels = Labels {
-            object_labels: std::collections::HashMap::from([(
-                "owner".to_string(),
-                "finance".to_string(),
-            )]),
+            object_labels: HashMap::from([("owner".to_string(), "finance".to_string())]),
             fields: vec![],
         };
 
@@ -766,7 +887,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let original_cache = Arc::clone(&custom_cache_table.object_cache);
+        let original_cache = Arc::clone(&custom_cache_table.metadata_cache);
         let rebuilt = custom_cache_table
             .into_builder()
             .metadata_location("s3://bucket/metadata/v2.metadata.json")
@@ -782,16 +903,16 @@ mod tests {
         );
         assert!(rebuilt.readonly());
         assert_eq!(rebuilt.labels(), Some(&labels));
-        assert_eq!(rebuilt.object_cache.cache_size_bytes(), 1024);
-        assert!(Arc::ptr_eq(&original_cache, &rebuilt.object_cache));
+        assert_eq!(rebuilt.cache_size_bytes, Some(1024));
+        assert!(Arc::ptr_eq(&original_cache, &rebuilt.metadata_cache));
 
         let resized = rebuilt
             .into_builder()
             .cache_size_bytes(2048)
             .build()
             .unwrap();
-        assert_eq!(resized.object_cache.cache_size_bytes(), 2048);
-        assert!(!Arc::ptr_eq(&original_cache, &resized.object_cache));
+        assert_eq!(resized.cache_size_bytes, Some(2048));
+        assert!(!Arc::ptr_eq(&original_cache, &resized.metadata_cache));
 
         let disabled_cache_table = Table::builder()
             .file_io(FileIO::new_with_memory())
@@ -803,7 +924,7 @@ mod tests {
             .unwrap();
 
         let rebuilt_disabled = disabled_cache_table.into_builder().build().unwrap();
-        assert_eq!(rebuilt_disabled.object_cache.cache_size_bytes(), 0);
+        assert_eq!(rebuilt_disabled.cache_size_bytes, Some(0));
         assert!(!rebuilt_disabled.readonly());
     }
 

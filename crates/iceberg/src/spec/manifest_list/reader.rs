@@ -17,11 +17,13 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use super::ManifestList;
+use crate::cache::IcebergMetadataCacheRef;
 use crate::encryption::{EncryptedInputFile, EncryptionManager};
 use crate::error::Result;
 use crate::io::FileIO;
-use crate::io::object_cache::ObjectCache;
 use crate::spec::{SnapshotRef, TableMetadataRef};
 use crate::{Error, ErrorKind};
 
@@ -33,7 +35,7 @@ pub struct ManifestListReader {
     file_io: FileIO,
     table_metadata: TableMetadataRef,
     encryption_manager: Option<Arc<EncryptionManager>>,
-    object_cache: Arc<ObjectCache>,
+    metadata_cache: IcebergMetadataCacheRef,
 }
 
 impl ManifestListReader {
@@ -42,14 +44,14 @@ impl ManifestListReader {
         file_io: FileIO,
         table_metadata: TableMetadataRef,
         encryption_manager: Option<Arc<EncryptionManager>>,
-        object_cache: Arc<ObjectCache>,
+        metadata_cache: IcebergMetadataCacheRef,
     ) -> Self {
         Self {
             snapshot,
             file_io,
             table_metadata,
             encryption_manager,
-            object_cache,
+            metadata_cache,
         }
     }
 
@@ -58,13 +60,15 @@ impl ManifestListReader {
     ///
     /// The returned manifest list may be shared with the cache and other readers.
     pub async fn load(&self) -> Result<Arc<ManifestList>> {
-        self.object_cache
-            .get_or_load_manifest_list(self.snapshot.manifest_list(), self.load_uncached())
+        self.metadata_cache
+            .manifest_list(self.snapshot.manifest_list(), ManifestListLoader {
+                reader: self,
+            })
             .await
     }
 
-    async fn load_uncached(&self) -> Result<ManifestList> {
-        let manifest_list_content = match self.snapshot.encryption_key_id() {
+    async fn fetch(&self) -> Result<Bytes> {
+        match self.snapshot.encryption_key_id() {
             Some(key_id) => {
                 let em = self.encryption_manager.as_ref().ok_or_else(|| {
                     Error::new(
@@ -74,19 +78,44 @@ impl ManifestListReader {
                 })?;
                 let key_metadata = em.decrypt_manifest_list_key_metadata(key_id).await?;
                 let input = self.file_io.new_input(self.snapshot.manifest_list())?;
-                EncryptedInputFile::new(input, key_metadata).read().await?
+                EncryptedInputFile::new(input, key_metadata).read().await
             }
             None => {
                 self.file_io
                     .new_input(self.snapshot.manifest_list())?
                     .read()
-                    .await?
+                    .await
             }
-        };
-        ManifestList::parse_with_version(
-            &manifest_list_content,
-            self.table_metadata.format_version(),
-        )
+        }
+    }
+}
+
+/// Loads one manifest list for an [`IcebergMetadataCache`](crate::cache::IcebergMetadataCache).
+#[derive(Debug)]
+pub struct ManifestListLoader<'a> {
+    reader: &'a ManifestListReader,
+}
+
+impl ManifestListLoader<'_> {
+    /// Returns whether the file is encrypted, so [`Self::fetch`] returns decrypted bytes that
+    /// must not be persisted.
+    pub fn is_encrypted(&self) -> bool {
+        self.reader.snapshot.encryption_key_id().is_some()
+    }
+
+    /// Reads the Avro bytes of the manifest list file, decrypted if it is encrypted.
+    pub async fn fetch(&self) -> Result<Bytes> {
+        self.reader.fetch().await
+    }
+
+    /// Decodes `bytes` returned by [`Self::fetch`] for this manifest list.
+    pub fn decode(&self, bytes: &[u8]) -> Result<ManifestList> {
+        ManifestList::parse_with_version(bytes, self.reader.table_metadata.format_version())
+    }
+
+    /// Fetches and decodes the manifest list.
+    pub async fn load(&self) -> Result<ManifestList> {
+        self.decode(&self.fetch().await?)
     }
 }
 
@@ -99,7 +128,7 @@ mod tests {
     use crate::encryption::kms::MemoryKeyManagementClient;
     use crate::encryption::{EncryptionManager, SensitiveBytes};
     use crate::io::FileIO;
-    use crate::io::object_cache::ObjectCache;
+    use crate::io::object_cache::InMemoryMetadataCache;
     use crate::spec::{
         FormatVersion, ManifestContentType, Operation, Snapshot, SnapshotRef, Summary,
         TableMetadata, TableMetadataRef,
@@ -136,7 +165,7 @@ mod tests {
             FileIO::new_with_fs(),
             metadata_ref,
             None,
-            Arc::new(ObjectCache::with_disabled_cache()),
+            Arc::new(InMemoryMetadataCache::new(0)),
         )
         .load()
         .await
@@ -181,7 +210,7 @@ mod tests {
             FileIO::new_with_fs(),
             metadata_ref,
             Some(Arc::new(mgr)),
-            Arc::new(ObjectCache::with_disabled_cache()),
+            Arc::new(InMemoryMetadataCache::new(0)),
         )
         .load()
         .await
