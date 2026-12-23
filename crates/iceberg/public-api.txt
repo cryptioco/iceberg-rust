@@ -71,6 +71,7 @@ pub struct iceberg::arrow::ArrowReaderBuilder
 impl iceberg::arrow::ArrowReaderBuilder
 pub fn iceberg::arrow::ArrowReaderBuilder::build(self) -> iceberg::arrow::ArrowReader
 pub fn iceberg::arrow::ArrowReaderBuilder::new(file_io: iceberg::io::FileIO, runtime: iceberg::Runtime) -> Self
+pub fn iceberg::arrow::ArrowReaderBuilder::with_metadata_cache(self, cache: core::option::Option<iceberg::cache::ParquetMetadataCacheRef>) -> Self
 pub fn iceberg::arrow::ArrowReaderBuilder::with_options(self, options: iceberg::arrow::ArrowReaderOptions) -> Self
 pub fn iceberg::arrow::ArrowReaderBuilder::with_parquet_options(self, options: iceberg::arrow::ParquetReadOptions) -> Self
 pub struct iceberg::arrow::ArrowReaderOptions
@@ -195,7 +196,13 @@ pub fn iceberg::cache::ObjectCache::set(&self, key: K, value: V)
 pub trait iceberg::cache::ObjectCacheProvide: core::marker::Send + core::marker::Sync
 pub fn iceberg::cache::ObjectCacheProvide::manifest_cache(&self) -> &dyn iceberg::cache::ObjectCache<alloc::string::String, alloc::sync::Arc<iceberg::spec::Manifest>>
 pub fn iceberg::cache::ObjectCacheProvide::manifest_list_cache(&self) -> &dyn iceberg::cache::ObjectCache<alloc::string::String, alloc::sync::Arc<iceberg::spec::ManifestList>>
+pub trait iceberg::cache::ParquetMetadataCache: core::fmt::Debug + core::marker::Send + core::marker::Sync
+pub fn iceberg::cache::ParquetMetadataCache::get_bloom_filter<'life0, 'life1, 'async_trait>(&'life0 self, path: &'life1 str, offset: u64) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<alloc::sync::Arc<parquet::bloom_filter::Sbbf>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn iceberg::cache::ParquetMetadataCache::get_metadata<'life0, 'life1, 'async_trait>(&'life0 self, path: &'life1 str) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::option::Option<alloc::sync::Arc<parquet::file::metadata::ParquetMetaData>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn iceberg::cache::ParquetMetadataCache::insert_bloom_filter<'life0, 'life1, 'async_trait>(&'life0 self, path: &'life1 str, offset: u64, bloom_filter: alloc::sync::Arc<parquet::bloom_filter::Sbbf>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
+pub fn iceberg::cache::ParquetMetadataCache::insert_metadata<'life0, 'life1, 'async_trait>(&'life0 self, path: &'life1 str, metadata: alloc::sync::Arc<parquet::file::metadata::ParquetMetaData>) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = ()> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait, 'life1: 'async_trait
 pub type iceberg::cache::ObjectCacheProvider = alloc::sync::Arc<dyn iceberg::cache::ObjectCacheProvide>
+pub type iceberg::cache::ParquetMetadataCacheRef = alloc::sync::Arc<dyn iceberg::cache::ParquetMetadataCache>
 pub mod iceberg::compression
 pub enum iceberg::compression::CompressionCodec
 pub iceberg::compression::CompressionCodec::Brotli(u8)
@@ -1560,6 +1567,7 @@ pub fn iceberg::scan::TableScanBuilder<'a>::with_concurrency_limit(self, limit: 
 pub fn iceberg::scan::TableScanBuilder<'a>::with_filter(self, predicate: iceberg::expr::Predicate) -> Self
 pub fn iceberg::scan::TableScanBuilder<'a>::with_ignore_delete_file_sizes(self, ignore_delete_file_sizes: bool) -> Self
 pub fn iceberg::scan::TableScanBuilder<'a>::with_manifest_entry_concurrency_limit(self, limit: usize) -> Self
+pub fn iceberg::scan::TableScanBuilder<'a>::with_metadata_cache(self, cache: core::option::Option<iceberg::cache::ParquetMetadataCacheRef>) -> Self
 pub type iceberg::scan::ArrowRecordBatchStream = futures_core::stream::BoxStream<'static, iceberg::Result<arrow_array::record_batch::RecordBatch>>
 pub type iceberg::scan::FileScanTaskStream = futures_core::stream::BoxStream<'static, iceberg::Result<iceberg::scan::FileScanTask>>
 pub mod iceberg::sensitive

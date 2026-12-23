@@ -28,6 +28,7 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 
 use super::ParquetReadOptions;
+use crate::cache::ParquetMetadataCacheRef;
 use crate::io::{FileMetadata, FileRead};
 
 /// ArrowFileReader is a wrapper around a FileRead that impls parquets AsyncFileReader.
@@ -35,6 +36,7 @@ pub struct ArrowFileReader {
     meta: FileMetadata,
     parquet_read_options: ParquetReadOptions,
     r: Box<dyn FileRead>,
+    metadata_cache: Option<(String, ParquetMetadataCacheRef)>,
 }
 
 impl ArrowFileReader {
@@ -44,7 +46,18 @@ impl ArrowFileReader {
             meta,
             parquet_read_options: ParquetReadOptions::builder().build(),
             r,
+            metadata_cache: None,
         }
+    }
+
+    /// Serves the footer and page index of the file at `path` from `cache`.
+    pub(crate) fn with_metadata_cache(
+        mut self,
+        path: String,
+        cache: ParquetMetadataCacheRef,
+    ) -> Self {
+        self.metadata_cache = Some((path, cache));
+        self
     }
 
     /// Configure all Parquet read options.
@@ -117,20 +130,34 @@ impl AsyncFileReader for ArrowFileReader {
         let metadata_options = options.map(|opts| opts.metadata_options().clone());
 
         async move {
+            let cache = self.metadata_cache.clone();
+            if let Some((path, cache)) = &cache
+                && let Some(metadata) = cache.get_metadata(path).await
+            {
+                return Ok(metadata);
+            }
+
+            let page_index_policy = |preload: bool| match cache {
+                Some(_) => PageIndexPolicy::Optional,
+                None => PageIndexPolicy::from(preload),
+            };
             let reader = ParquetMetaDataReader::new()
                 .with_prefetch_hint(Some(self.parquet_read_options.metadata_size_hint()))
-                .with_column_index_policy(PageIndexPolicy::from(
+                .with_column_index_policy(page_index_policy(
                     self.parquet_read_options.preload_column_index(),
                 ))
-                .with_offset_index_policy(PageIndexPolicy::from(
+                .with_offset_index_policy(page_index_policy(
                     self.parquet_read_options.preload_offset_index(),
                 ))
                 .with_metadata_options(metadata_options)
                 .with_decryption_properties(decryption_properties);
             let size = self.meta.size;
-            let meta = reader.load_and_finish(self, size).await?;
+            let meta = Arc::new(reader.load_and_finish(self, size).await?);
 
-            Ok(Arc::new(meta))
+            if let Some((path, cache)) = &cache {
+                cache.insert_metadata(path, Arc::clone(&meta)).await;
+            }
+            Ok(meta)
         }
         .boxed()
     }

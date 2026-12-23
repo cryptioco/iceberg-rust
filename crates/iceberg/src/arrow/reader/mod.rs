@@ -18,6 +18,7 @@
 //! Parquet file data reader
 
 use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
+use crate::cache::ParquetMetadataCacheRef;
 use crate::io::FileIO;
 use crate::runtime::Runtime;
 use crate::util::available_parallelism;
@@ -55,6 +56,7 @@ pub struct ArrowReaderBuilder {
     options: ArrowReaderOptions,
     file_io: FileIO,
     runtime: Runtime,
+    metadata_cache: Option<ParquetMetadataCacheRef>,
 }
 
 impl ArrowReaderBuilder {
@@ -64,7 +66,16 @@ impl ArrowReaderBuilder {
             options: ArrowReaderOptions::default(),
             file_io,
             runtime,
+            metadata_cache: None,
         }
+    }
+
+    /// Serves Parquet footers, page indexes and bloom filters of data files from `cache`.
+    ///
+    /// Encrypted files bypass the cache.
+    pub fn with_metadata_cache(mut self, cache: Option<ParquetMetadataCacheRef>) -> Self {
+        self.metadata_cache = cache;
+        self
     }
 
     /// Replaces all reader settings while preserving local I/O and runtime resources.
@@ -97,6 +108,7 @@ impl ArrowReaderBuilder {
                 self.runtime.clone(),
             ),
             runtime: self.runtime.clone(),
+            metadata_cache: self.metadata_cache,
         }
     }
 }
@@ -109,6 +121,7 @@ pub struct ArrowReader {
     delete_file_loader: CachingDeleteFileLoader,
 
     runtime: Runtime,
+    metadata_cache: Option<ParquetMetadataCacheRef>,
 }
 
 #[cfg(test)]

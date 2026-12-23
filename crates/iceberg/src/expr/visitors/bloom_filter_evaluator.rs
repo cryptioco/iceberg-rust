@@ -19,6 +19,7 @@
 //! a row group can be skipped.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use fnv::FnvHashSet;
 use parquet::basic::Type as PhysicalType;
@@ -38,7 +39,7 @@ const ROW_GROUP_CANT_MATCH: Result<bool> = Ok(false);
 /// encoding of that column. A probe must be encoded the way the writer encoded
 /// the values it inserted, so the encoding travels with the filter.
 pub(crate) struct ColumnBloomFilter {
-    sbbf: Sbbf,
+    sbbf: Arc<Sbbf>,
     physical_type: PhysicalType,
     /// `type_length` from the file's column descriptor. Only meaningful for
     /// `FIXED_LEN_BYTE_ARRAY`.
@@ -46,9 +47,13 @@ pub(crate) struct ColumnBloomFilter {
 }
 
 impl ColumnBloomFilter {
-    pub(crate) fn new(sbbf: Sbbf, physical_type: PhysicalType, type_length: i32) -> Self {
+    pub(crate) fn new(
+        sbbf: impl Into<Arc<Sbbf>>,
+        physical_type: PhysicalType,
+        type_length: i32,
+    ) -> Self {
         Self {
-            sbbf,
+            sbbf: sbbf.into(),
             physical_type,
             type_length,
         }

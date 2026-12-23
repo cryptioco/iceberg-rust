@@ -504,6 +504,7 @@ mod tests {
     use std::collections::HashMap;
     use std::fs::File;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
@@ -527,6 +528,7 @@ mod tests {
     use super::filter_schema;
     use crate::Runtime;
     use crate::arrow::caching_delete_file_loader::{EqDeleteKey, EqDeleteKeySet, EqDeleteSet};
+    use crate::arrow::test_utils::MapMetadataCache;
     use crate::arrow::{
         ArrowReader, ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions, ParquetReadOptions,
     };
@@ -3411,6 +3413,64 @@ mod tests {
                 .map(|i| interleaved(g, i))
                 .collect::<Vec<_>>(),
         ))
+    }
+
+    #[tokio::test]
+    async fn test_bloom_filters_served_from_metadata_cache() {
+        let tmp = TempDir::new().unwrap();
+        let path = format!("{}/int32_cached.parquet", tmp.path().to_str().unwrap());
+        write_value_fixture(&path, DataType::Int32, int_group, true);
+        let schema = value_schema(Type::Primitive(PrimitiveType::Int));
+        let cache = Arc::new(MapMetadataCache::default());
+
+        let read = || async {
+            let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+                .with_options(
+                    ReaderOptions::builder()
+                        .with_bloom_filter_enabled(true)
+                        .build(),
+                )
+                .with_metadata_cache(Some(cache.clone()))
+                .build();
+            let task = FileScanTask::builder()
+                .with_file_size_in_bytes(std::fs::metadata(&path).unwrap().len())
+                .with_start(0)
+                .with_length(0)
+                .with_data_file_path(path.clone())
+                .with_data_file_format(DataFileFormat::Parquet)
+                .with_schema(schema.clone())
+                .with_project_field_ids(vec![1])
+                .with_predicate(Some(
+                    Reference::new("v")
+                        .equal_to(Datum::int(ABSENT_INT))
+                        .bind(schema.clone(), true)
+                        .unwrap(),
+                ))
+                .with_case_sensitive(false)
+                .build()
+                .unwrap();
+            let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+            let result = reader.read(tasks).unwrap();
+            let metrics = result.metrics().clone();
+            let batches: Vec<RecordBatch> = result.stream().try_collect().await.unwrap();
+            (batches, metrics.bytes_read())
+        };
+
+        let (cold, cold_bytes) = read().await;
+        let (warm, warm_bytes) = read().await;
+
+        assert_eq!(0, rows(&collapse(&cold)));
+        assert_eq!(0, rows(&collapse(&warm)));
+        assert_eq!(GROUPS as usize, cache.bloom_filters.lock().unwrap().len());
+        assert_eq!(
+            GROUPS as usize,
+            cache.bloom_filter_hits.load(Ordering::Relaxed)
+        );
+        assert!(cold_bytes > 0);
+        assert_eq!(
+            0, warm_bytes,
+            "footer and bloom filters must all come from the cache"
+        );
     }
 
     #[tokio::test]

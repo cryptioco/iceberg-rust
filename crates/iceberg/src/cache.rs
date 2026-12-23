@@ -17,7 +17,12 @@
 
 //! Cache management for Iceberg.
 
+use std::fmt::Debug;
 use std::sync::Arc;
+
+use async_trait::async_trait;
+use parquet::bloom_filter::Sbbf;
+use parquet::file::metadata::ParquetMetaData;
 
 use crate::spec::{Manifest, ManifestList};
 
@@ -54,10 +59,29 @@ pub trait ObjectCacheProvide: Send + Sync {
 /// CacheProvider is a type alias for a thread-safe reference-counted pointer to a CacheProvide trait object.
 pub type ObjectCacheProvider = Arc<dyn ObjectCacheProvide>;
 
+/// Caches decoded Parquet metadata of immutable data files, shared by every scan.
+///
+/// Entries are keyed by file path, so paths must be unique across the tables sharing a cache.
+#[async_trait]
+pub trait ParquetMetadataCache: Debug + Send + Sync {
+    /// Returns the footer, with its page index if the file has one, of the file at `path`.
+    async fn get_metadata(&self, path: &str) -> Option<Arc<ParquetMetaData>>;
+    /// Caches the footer and page index of the file at `path`.
+    async fn insert_metadata(&self, path: &str, metadata: Arc<ParquetMetaData>);
+    /// Returns the bloom filter stored at `offset` in the file at `path`.
+    async fn get_bloom_filter(&self, path: &str, offset: u64) -> Option<Arc<Sbbf>>;
+    /// Caches the bloom filter stored at `offset` in the file at `path`.
+    async fn insert_bloom_filter(&self, path: &str, offset: u64, bloom_filter: Arc<Sbbf>);
+}
+
+/// A shared [`ParquetMetadataCache`].
+pub type ParquetMetadataCacheRef = Arc<dyn ParquetMetadataCache>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     struct _TestDynCompatibleForObjectCache(Arc<dyn ObjectCache<String, Arc<Manifest>>>);
     struct _TestDynCompatibleForObjectCacheProvider(ObjectCacheProvider);
+    struct _TestDynCompatibleForParquetMetadataCache(ParquetMetadataCacheRef);
 }

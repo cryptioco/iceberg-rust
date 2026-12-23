@@ -35,6 +35,7 @@ pub use task::*;
 
 use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions};
 pub use crate::arrow::{ScanMetrics, ScanResult};
+use crate::cache::ParquetMetadataCacheRef;
 use crate::delete_file_index::DeleteFileIndex;
 use crate::error::invalid_data;
 use crate::expr::visitors::inclusive_metrics_evaluator::InclusiveMetricsEvaluator;
@@ -188,6 +189,7 @@ pub struct TableScanBuilder<'a> {
     concurrency_limit_manifest_entries: usize,
     concurrency_limit_manifest_files: usize,
     ignore_delete_file_sizes: bool,
+    metadata_cache: Option<ParquetMetadataCacheRef>,
 }
 
 impl<'a> TableScanBuilder<'a> {
@@ -205,7 +207,16 @@ impl<'a> TableScanBuilder<'a> {
             concurrency_limit_manifest_entries: num_cpus,
             concurrency_limit_manifest_files: num_cpus,
             ignore_delete_file_sizes: false,
+            metadata_cache: None,
         }
+    }
+
+    /// Serves Parquet footers, page indexes and bloom filters of data files from `cache`.
+    ///
+    /// Encrypted files bypass the cache.
+    pub fn with_metadata_cache(mut self, cache: Option<ParquetMetadataCacheRef>) -> Self {
+        self.metadata_cache = cache;
+        self
     }
 
     /// Sets the scan's case sensitivity
@@ -422,6 +433,7 @@ impl<'a> TableScanBuilder<'a> {
                         concurrency_limit_manifest_entries: self.concurrency_limit_manifest_entries,
                         concurrency_limit_manifest_files: self.concurrency_limit_manifest_files,
                         runtime: self.table.runtime().clone(),
+                        metadata_cache: self.metadata_cache,
                     });
                 };
                 current_snapshot_id.clone()
@@ -489,6 +501,7 @@ impl<'a> TableScanBuilder<'a> {
             concurrency_limit_manifest_entries: self.concurrency_limit_manifest_entries,
             concurrency_limit_manifest_files: self.concurrency_limit_manifest_files,
             runtime: self.table.runtime().clone(),
+            metadata_cache: self.metadata_cache,
         })
     }
 }
@@ -511,6 +524,7 @@ pub struct TableScan {
     concurrency_limit_manifest_entries: usize,
 
     runtime: Runtime,
+    metadata_cache: Option<ParquetMetadataCacheRef>,
 }
 
 impl TableScan {
@@ -709,6 +723,7 @@ impl TableScan {
     pub async fn to_arrow(&self, options: ArrowReaderOptions) -> Result<ArrowRecordBatchStream> {
         ArrowReaderBuilder::new(self.file_io.clone(), self.runtime.clone())
             .with_options(options)
+            .with_metadata_cache(self.metadata_cache.clone())
             .build()
             .read(self.plan_files().await?)
             .map(|result| result.stream())

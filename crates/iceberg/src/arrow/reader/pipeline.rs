@@ -46,6 +46,7 @@ use crate::arrow::caching_delete_file_loader::CachingDeleteFileLoader;
 use crate::arrow::int96::coerce_int96_timestamps;
 use crate::arrow::record_batch_transformer::RecordBatchTransformerBuilder;
 use crate::arrow::scan_metrics::{CountingFileRead, ScanMetrics, ScanResult};
+use crate::cache::ParquetMetadataCacheRef;
 use crate::encryption::StandardKeyMetadata;
 use crate::error::{Result, invalid_data};
 use crate::expr::BoundPredicate;
@@ -87,6 +88,7 @@ impl ArrowReader {
             parquet_read_options: self.options.parquet_options().clone(),
             scan_metrics: scan_metrics.clone(),
             runtime: self.runtime,
+            metadata_cache: self.metadata_cache,
         };
 
         // Fast-path for single concurrency to avoid overhead of try_flatten_unordered
@@ -143,6 +145,7 @@ struct FileScanTaskReader {
     parquet_read_options: ParquetReadOptions,
     scan_metrics: ScanMetrics,
     runtime: Runtime,
+    metadata_cache: Option<ParquetMetadataCacheRef>,
 }
 
 // Borrow an existing selection, or enumerate all groups for a whole-file scan.
@@ -181,6 +184,11 @@ impl FileScanTaskReader {
             task.deletes(),
             self.row_selection_enabled,
         );
+        let metadata_cache = self
+            .metadata_cache
+            .clone()
+            .filter(|_| key_metadata.is_none());
+        let open_cache = metadata_cache.clone();
         let opening = self
             .runtime
             .io()
@@ -192,6 +200,7 @@ impl FileScanTaskReader {
                     parquet_read_options,
                     &bytes_read,
                     key_metadata.as_deref(),
+                    open_cache,
                 )
                 .await
             })
@@ -597,6 +606,8 @@ impl FileScanTaskReader {
                 let bloom_predicate = predicate.clone();
                 let bloom_candidates = candidates.as_ref().to_vec();
                 let bloom_field_ids = field_id_map.clone();
+                let bloom_cache =
+                    metadata_cache.map(|cache| (task.data_file_path().to_string(), cache));
                 let mut builder = record_batch_stream_builder;
                 let (builder, bloom_filtered) = self
                     .runtime
@@ -607,6 +618,7 @@ impl FileScanTaskReader {
                             &mut builder,
                             &bloom_candidates,
                             &bloom_field_ids,
+                            bloom_cache.as_ref(),
                         )
                         .await;
                         (builder, filtered)
@@ -774,6 +786,7 @@ impl FileScanTaskReader {
         builder: &mut ParquetRecordBatchStreamBuilder<ArrowFileReader>,
         candidate_row_groups: &[usize],
         field_id_map: &HashMap<i32, usize>,
+        cache: Option<&(String, ParquetMetadataCacheRef)>,
     ) -> Result<Vec<usize>> {
         // Only collect field IDs from eq/in predicates — the only types
         // bloom filters can help with. Skip columns not in the parquet schema.
@@ -796,17 +809,35 @@ impl FileScanTaskReader {
                 let col_meta = builder.metadata().row_group(rg_idx).column(col_idx);
 
                 // Only attempt to load if this column chunk actually has a bloom filter
-                if col_meta.bloom_filter_offset().is_none() {
+                let Some(offset) = col_meta.bloom_filter_offset() else {
                     continue;
-                }
+                };
+                let offset = offset as u64;
 
                 let physical_type = col_meta.column_type();
                 let type_length = col_meta.column_descr().type_length();
 
-                match builder
-                    .get_row_group_column_bloom_filter(rg_idx, col_idx)
-                    .await
-                {
+                let cached = match cache {
+                    Some((path, cache)) => cache.get_bloom_filter(path, offset).await,
+                    None => None,
+                };
+                let loaded = match cached {
+                    Some(sbbf) => Ok(Some(sbbf)),
+                    None => {
+                        let loaded = builder
+                            .get_row_group_column_bloom_filter(rg_idx, col_idx)
+                            .await
+                            .map(|sbbf| sbbf.map(Arc::new));
+                        if let (Some((path, cache)), Ok(Some(sbbf))) = (cache, &loaded) {
+                            cache
+                                .insert_bloom_filter(path, offset, Arc::clone(sbbf))
+                                .await;
+                        }
+                        loaded
+                    }
+                };
+
+                match loaded {
                     Ok(Some(sbbf)) => {
                         bloom_filters.insert(
                             field_id,
@@ -850,6 +881,7 @@ impl ArrowReader {
         parquet_read_options: ParquetReadOptions,
         bytes_read: &Arc<AtomicU64>,
         key_metadata: Option<&[u8]>,
+        metadata_cache: Option<ParquetMetadataCacheRef>,
     ) -> Result<(ArrowFileReader, ArrowReaderMetadata)> {
         let parquet_file = file_io.new_input(data_file_path)?;
         let counting_reader =
@@ -859,6 +891,7 @@ impl ArrowReader {
             file_size_in_bytes,
             parquet_read_options,
             key_metadata,
+            metadata_cache.map(|cache| (data_file_path.to_string(), cache)),
         )
         .await
     }
@@ -868,6 +901,7 @@ impl ArrowReader {
         file_size_in_bytes: u64,
         parquet_read_options: ParquetReadOptions,
         key_metadata: Option<&[u8]>,
+        metadata_cache: Option<(String, ParquetMetadataCacheRef)>,
     ) -> Result<(ArrowFileReader, ArrowReaderMetadata)> {
         let mut reader = ArrowFileReader::new(
             FileMetadata {
@@ -876,6 +910,9 @@ impl ArrowReader {
             parquet_reader,
         )
         .with_parquet_read_options(parquet_read_options);
+        if let Some((path, cache)) = metadata_cache {
+            reader = reader.with_metadata_cache(path, cache);
+        }
 
         let arrow_reader_options = Self::build_arrow_reader_options(key_metadata)?;
 
@@ -922,6 +959,7 @@ mod tests {
     use std::collections::HashMap;
     use std::fs::File;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use arrow_array::cast::AsArray;
     use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
@@ -934,7 +972,7 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::Runtime;
-    use crate::arrow::test_utils::write_encrypted_parquet;
+    use crate::arrow::test_utils::{MapMetadataCache, write_encrypted_parquet};
     use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions as ReaderOptions};
     use crate::io::FileIO;
     use crate::metadata_columns::{
@@ -4240,6 +4278,91 @@ mod tests {
         let metrics = scan.metrics().clone();
         let batches = scan.stream().try_collect().await.unwrap();
         (batches, metrics.bytes_read())
+    }
+
+    async fn scan_task_with_cache(
+        task: FileScanTask,
+        cache: Arc<MapMetadataCache>,
+    ) -> (Vec<RecordBatch>, u64) {
+        let reader = ArrowReaderBuilder::new(FileIO::new_with_fs(), Runtime::current())
+            .with_metadata_cache(Some(cache))
+            .build();
+        let tasks = Box::pin(futures::stream::iter(vec![Ok(task)])) as FileScanTaskStream;
+        let scan = reader.read(tasks).unwrap();
+        let metrics = scan.metrics().clone();
+        let batches = scan.stream().try_collect().await.unwrap();
+        (batches, metrics.bytes_read())
+    }
+
+    #[tokio::test]
+    async fn test_metadata_cache_serves_footer_and_page_index() {
+        let tmp_dir = TempDir::new().unwrap();
+        let dir = tmp_dir.path().to_str().unwrap();
+        let task = metadata_projection_task(
+            write_parquet_with_wide_column(dir, "cached.parquet", vec![], vec![]),
+            id_and_wide_schema(),
+            vec![2],
+        );
+        let cache = Arc::new(MapMetadataCache::default());
+
+        let (cold_batches, cold_bytes) = scan_task_with_cache(task.clone(), cache.clone()).await;
+        let (warm_batches, warm_bytes) = scan_task_with_cache(task.clone(), cache.clone()).await;
+        let (uncached_batches, _) = scan_task(task.clone()).await;
+
+        let cached = cache.metadata.lock().unwrap()[task.data_file_path()].clone();
+        assert!(cached.page_index().is_some());
+        assert_eq!(cache.metadata_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(cold_batches, warm_batches);
+        assert_eq!(cold_batches, uncached_batches);
+        assert!(warm_bytes > 0, "data pages must still be read from storage");
+        assert!(warm_bytes < cold_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_metadata_cache_skips_encrypted_files() {
+        let tmp_dir = TempDir::new().unwrap();
+        let file_path = format!("{}/encrypted.parquet", tmp_dir.path().to_str().unwrap());
+        let encryption_key = b"0123456789abcdef";
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                "1".to_string(),
+            )])),
+        ]));
+        let ids = Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef;
+        let batch = RecordBatch::try_new(arrow_schema, vec![ids]).unwrap();
+        write_encrypted_parquet(&file_path, &batch, encryption_key, None);
+        let key_metadata = crate::encryption::StandardKeyMetadata::try_new(encryption_key)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let task = FileScanTask::builder()
+            .with_file_size_in_bytes(std::fs::metadata(&file_path).unwrap().len())
+            .with_start(0)
+            .with_length(0)
+            .with_data_file_path(file_path)
+            .with_data_file_format(DataFileFormat::Parquet)
+            .with_schema(schema)
+            .with_project_field_ids(vec![1])
+            .with_case_sensitive(false)
+            .with_key_metadata(Some(key_metadata))
+            .build()
+            .unwrap();
+        let cache = Arc::new(MapMetadataCache::default());
+
+        let (batches, _) = scan_task_with_cache(task, cache.clone()).await;
+
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        assert!(cache.metadata.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
